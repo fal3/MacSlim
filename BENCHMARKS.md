@@ -2,6 +2,21 @@
 
 Two independently launched test servers needed the same port. Both finished in **10 of 10 pairs with a shared slot** and **0 of 10 pairs without one**. The price of taking turns is waiting. Parallel Swift compiles finished sooner, and a plain sequence was the lightest choice when one caller could launch both jobs.
 
+## Concurrent requests for the same artifact
+
+Run `/usr/bin/python3 benchmarks/share.py` from the checkout. Four processes request one Python zipapp with a shared working directory, output, environment and input key. The script counts actual producer invocations and runs the resulting archive. A one-second delay on the first invocation creates a window for all callers to overlap. This fixture tests correctness only.
+
+| Command | Requests | Producer launches | Joined an existing build |
+| --- | ---: | ---: | ---: |
+| `run --slot example` | 4 | 4 | 0 |
+| `share --key … --output demo.pyz` | 4 | 1 | 3 |
+
+For a workload trial, count the number of simultaneous requests for exactly the same artifact before measuring speed. Keep the working directory, inputs, output path and environment fixed. Compare the time from submission until the last caller exits, including queue time. Check outputs and failures. Separate unchanged builds from rebuilds and keep existing incremental caches enabled in both modes. A shared request reduces the number of tool invocations. If the build system already skips compilation, the time saved is limited to repeated startup and validation work.
+
+A useful team trial should also count how often eligible requests actually overlap. A developer who runs isolated builds on different revisions may see no benefit. Wrap only the shared build stage. Keep independent test results and device reservations separate.
+
+The historical measurements below describe the earlier slot command. The report retains the original executable digest to make that distinction visible.
+
 ## Mac mini · December 14, 2026
 
 Apple M4, 16 GiB, macOS 26.2, Xcode 26.6, Apple Swift 6.3.3, Apple Python 3.9.6. The tested executable was [`macslim`](macslim) at `c442d70ac7cb70551374b130f336b60fdb743465`, SHA-256 `5f0cc6bb2761a54f63258927334e228f4023e0004cd87d79200d7e4ae15e2a4a`. Start and end snapshots showed normal memory pressure, zero booted simulators and three other `xcodebuild` processes. The host was shared.

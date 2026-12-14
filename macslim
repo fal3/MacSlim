@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -34,51 +35,71 @@ def lock_root():
 
 
 @contextlib.contextmanager
-def slot(name, timeout):
-    # A stable inode matters. Never delete, truncate or rewrite a live lock.
-    root = lock_root()
+def private_directory(root):
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(directory)
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise PermissionError("unsafe slot directory")
-        leaf = slot_name(name) + ".lock"
-        # On Darwin a racing first openat(O_CREAT | O_NOFOLLOW) can report
-        # ENOENT. Retry just that open against the already-checked directory.
-        # Keep the same flags on every attempt and validate the resulting fd.
-        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-        for attempt in range(4):
-            try:
-                fd = os.open(leaf, flags, 0o600, dir_fd=directory)
-                break
-            except FileNotFoundError:
-                if attempt == 3:
-                    raise
-                time.sleep(0.001 * (2 ** attempt))
+            raise PermissionError("unsafe directory")
+        yield directory
     finally:
         os.close(directory)
+
+
+def open_private(directory, leaf, flags):
+    fd = os.open(leaf, flags | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                 0o600, dir_fd=directory)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_nlink != 1 or info.st_mode & 0o077):
-            raise PermissionError("unsafe slot file")
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                delay = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
-                if delay <= 0:
-                    raise TimeoutError("slot busy") from None
-                time.sleep(delay)
+            raise PermissionError("unsafe file")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def acquire(fd, mode, deadline):
+    while True:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            delay = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+            if delay <= 0:
+                raise TimeoutError("busy") from None
+            time.sleep(delay)
+
+
+@contextlib.contextmanager
+def mutex(directory, leaf, deadline):
+    # Darwin sometimes reports ENOENT when two callers both create a new lock.
+    for attempt in range(4):
+        try:
+            fd = open_private(directory, leaf, os.O_CREAT)
+            break
+        except FileNotFoundError:
+            if attempt == 3:
+                raise
+            time.sleep(0.001 * (2 ** attempt))
+    try:
+        acquire(fd, fcntl.LOCK_EX, deadline)
         yield
     finally:
         os.close(fd)
 
 
-def supervise(command):
+@contextlib.contextmanager
+def slot(name, timeout):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with private_directory(lock_root()) as directory:
+        with mutex(directory, slot_name(name) + ".lock", deadline):
+            yield
+
+
+def supervise(command, *, shared_fd=None):
     """Keep the lock in this process while the direct child runs."""
     child = None
     pending = []
@@ -92,7 +113,13 @@ def supervise(command):
     previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
         try:
-            child = subprocess.Popen(command, close_fds=True)
+            # For shared builds the foreground child also holds the generation
+            # lock, so losing the wrapper cannot immediately admit a new writer.
+            child = subprocess.Popen(
+                command, close_fds=True,
+                pass_fds=() if shared_fd is None else (shared_fd,),
+                stdin=None if shared_fd is None else subprocess.DEVNULL,
+            )
         except FileNotFoundError:
             print("macslim: executable not found", file=sys.stderr)
             return 127
@@ -106,6 +133,82 @@ def supervise(command):
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+
+
+def elect(directory, name, identity):
+    """Under the index mutex, pin the active inode or start a fresh generation."""
+    try:
+        fd = open_private(directory, name, 0)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return fd, False
+        except BaseException:
+            os.close(fd)
+            raise
+        # A previous owner died. Never reuse its inode: waiters can still
+        # refer to it, and must never receive the next generation's result.
+        os.close(fd)
+        os.unlink(name, dir_fd=directory)
+    fd = open_private(directory, name, os.O_CREAT | os.O_EXCL)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.write(fd, identity) != len(identity):
+            raise OSError("short identity write")
+        return fd, True
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def share(key, output, command, timeout):
+    # The output determines who can write. All other inputs must also match
+    # to join the writer. Never store raw arguments, paths or environment.
+    deadline = None if timeout is None else time.monotonic() + timeout
+    path = os.path.abspath(output)
+    name = hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest() + ".active"
+    identity = hashlib.sha256(json.dumps(
+        [key, os.getcwd(), path, command, sorted(os.environ.items())],
+        ensure_ascii=True, separators=(",", ":")
+    ).encode("ascii")).digest()
+    with private_directory(lock_root().parent / "shares") as directory:
+        # Only registration and removal use this mutex. Different outputs
+        # may execute concurrently. Each follower retains its own open fd.
+        with mutex(directory, "index.lock", deadline):
+            fd, owner = elect(directory, name, identity)
+        try:
+            if not owner:
+                if os.pread(fd, len(identity), 0) != identity:
+                    print("macslim: output busy with different inputs", file=sys.stderr)
+                    return 75
+                print("macslim: joined active build", file=sys.stderr, flush=True)
+                acquire(fd, fcntl.LOCK_SH, deadline)
+                status = os.pread(fd, 1, len(identity))
+                if len(status) != 1:
+                    print("macslim: owner exited without a result", file=sys.stderr)
+                    return 74
+                code = status[0]
+                if code == 0 and not os.path.exists(path):
+                    print("macslim: shared output missing", file=sys.stderr)
+                    return 74
+                return code
+
+            code = supervise(command, shared_fd=fd)
+            if code == 0 and not os.path.exists(path):
+                print("macslim: command succeeded but output is missing", file=sys.stderr)
+                code = 74
+            with mutex(directory, "index.lock", None):
+                # Unlink before publishing. Existing followers can read the
+                # status after close. A subsequent invocation must run again.
+                os.unlink(name, dir_fd=directory)
+                if os.pwrite(fd, bytes([code]), len(identity)) != 1:
+                    raise OSError("short status write")
+            return code
+        finally:
+            os.close(fd)
 
 
 def probe(argv, parse):
@@ -159,6 +262,11 @@ def main(argv=None):
     run.add_argument("--slot", type=slot_name, default="simulator", help="slot name (default simulator)")
     run.add_argument("--wait", type=seconds, metavar="SECONDS", help="limit queue time (0 means try once)")
     run.add_argument("command", nargs=argparse.REMAINDER, help="-- program [arguments ...]")
+    shared = commands.add_parser("share", help="join an identical in-flight artifact build")
+    shared.add_argument("--key", required=True, help="revision or digest of all build inputs")
+    shared.add_argument("--output", required=True, help="common artifact path required on success")
+    shared.add_argument("--wait", type=seconds, metavar="SECONDS", help="limit time spent joining")
+    shared.add_argument("command", nargs=argparse.REMAINDER, help="-- program [arguments ...]")
     args = parser.parse_args(argv)
     if args.action == "status":
         data = snapshot()
@@ -170,15 +278,19 @@ def main(argv=None):
                 print(f"{label}: {data[key] if data[key] is not None else 'unknown'}")
         return 0
     if len(args.command) < 2 or args.command[0] != "--" or not args.command[1]:
-        run.error("supply -- followed by a foreground command")
+        (shared if args.action == "share" else run).error("supply -- followed by a foreground command")
     try:
+        if args.action == "share":
+            if not args.key.strip() or not args.output.strip():
+                shared.error("--key and --output must be nonempty")
+            return share(args.key, args.output, args.command[1:], args.wait)
         with slot(args.slot, args.wait):
             return supervise(args.command[1:])
     except TimeoutError:
-        print("macslim: slot busy", file=sys.stderr)
+        print("macslim: shared build busy" if args.action == "share" else "macslim: slot busy", file=sys.stderr)
         return 75
     except OSError:
-        print("macslim: cannot open or lock private slot", file=sys.stderr)
+        print("macslim: cannot coordinate shared build" if args.action == "share" else "macslim: cannot open or lock private slot", file=sys.stderr)
         return 73
     except KeyboardInterrupt:
         return 130
