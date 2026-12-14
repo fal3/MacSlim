@@ -1,27 +1,39 @@
-# MacSlim
+![MacSlim — four terminal requests share one build on macOS.](docs/macslim.png)
 
-Coordinate local developer commands from separate terminals, agents and CI runners under one macOS account.
+**MacSlim** lets terminals, coding agents and CI runners under one macOS account share a build that's already in progress. The first caller runs the command. Matching callers wait for the same output and receive its exit status.
 
-- **Same build, same output** — `macslim share` runs the first request and gives overlapping callers its exit status. All callers use the same artifact.
-- **Different tasks, one resource** — `macslim run` gives each command a turn with a simulator, fixed port or test device.
+[Try the demo](#try-it-on-your-mac) · [See the measurements](BENCHMARKS.md) · [Reserve a device](#take-turns) · [MIT license](LICENSE)
 
-Independent outputs and unrelated slots can run concurrently. The executable needs Python 3.9 or newer and has no package dependencies or resident service.
+## One Xcode launch instead of four
 
-## Get started
+Four callers asked for the same [Wisply](https://www.wisply.ai) iOS test build at once. With a queue, each launched Xcode in turn. With `macslim share`, three joined the first build.
+
+[![On an M4 Mac mini, the median time for all four requests fell from 26.23 seconds queued to 6.84 seconds shared. Four trials per mode, with no Swift recompilation.](docs/warm-builds.png)](BENCHMARKS.md#four-requests-for-one-ios-build)
+
+**All 32 warm requests succeeded.** Xcode already had the compiled files. Sharing saved repeat launches on this Mac mini. The benchmark timed `build-for-testing` through the last caller’s exit. UI test execution was outside the measurement.
+
+[Inspect all ten trials, including two rebuilds](benchmarks/data/ios-builds.csv) · [Read the setup and limits](BENCHMARKS.md#four-requests-for-one-ios-build)
+
+## Try it on your Mac
+
+MacSlim is a single executable. It needs Python 3.9 or newer and runs without extra packages or a background service.
 
 ```sh
 git clone https://github.com/fal3/MacSlim.git
 cd MacSlim
-./macslim --help
-```
-
-## Share a build
-
-Copy the single executable to your PATH, or use it from the checkout. Run this demo to compare four clients queuing four builds with four clients sharing one build. It uses a temporary directory and verifies the resulting Python application.
-
-```sh
 /usr/bin/python3 benchmarks/share.py
 ```
+
+The demo builds and runs a tiny Python app in a temporary directory. It checks the launch count and output without needing Xcode or Wisply.
+
+| Four matching requests | Build commands | Callers that joined |
+| --- | ---: | ---: |
+| `macslim run` with one slot | 4 | 0 |
+| `macslim share` | 1 | 3 |
+
+Use **`share`** when everyone needs the same artifact at the same time. A later request starts a fresh build. Use **[`run`](#take-turns)** when every job must run but only one can use a simulator, port or test device at a time. Independent outputs and unrelated slots can run concurrently.
+
+## Share a build
 
 For a real package, have each caller use the same immutable source checkout and a revision-specific output path. This example assumes a clean Git checkout with the Python application in `src/`. Include toolchain, dependencies, generated sources and any other inputs in your key.
 
@@ -94,7 +106,7 @@ MacSlim creates private, empty lock files under `~/Library/Application Support/M
 /usr/bin/python3 benchmarks/report.py
 ```
 
-The tests use disposable jobs, temporary homes and simulated status probes. The historical report prints a digest mismatch when run against a later executable. [BENCHMARKS.md](BENCHMARKS.md) covers the optional contention and compiler fixtures.
+The tests use disposable jobs, temporary homes and simulated status probes. The report checks the executable against the revision used for each benchmark. [BENCHMARKS.md](BENCHMARKS.md) covers the optional contention and compiler fixtures.
 
 ## Licensing
 

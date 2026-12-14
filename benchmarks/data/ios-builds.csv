@@ -1,0 +1,11 @@
+mode,condition,trial,requests,xcode_launches,joined,swift_files,successful,seconds
+queue,warm,1,4,4,0,0,4,20.450
+queue,warm,2,4,4,0,0,4,23.617
+queue,warm,3,4,4,0,0,4,31.515
+queue,warm,4,4,4,0,0,4,28.843
+share,warm,1,4,1,3,0,4,11.116
+share,warm,2,4,1,3,0,4,5.666
+share,warm,3,4,1,3,0,4,7.432
+share,warm,4,4,1,3,0,4,6.241
+queue,rebuild,1,4,4,0,1644,4,152.145
+share,rebuild,1,4,1,3,1644,4,121.750

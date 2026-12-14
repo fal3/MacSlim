@@ -1,8 +1,32 @@
-# When does a shared slot help?
+# MacSlim benchmarks
 
-Two independently launched test servers needed the same port. Both finished in **10 of 10 pairs with a shared slot** and **0 of 10 pairs without one**. The price of taking turns is waiting. Parallel Swift compiles finished sooner, and a plain sequence was the lightest choice when one caller could launch both jobs.
+Use `share` for duplicate requests and `run` for exclusive access to a resource. The measurements below separate the time saved by skipping duplicate commands from the cost of waiting for a turn.
 
-## Concurrent requests for the same artifact
+## Four requests for one iOS build
+
+![Four simultaneous requests for a warm Wisply iOS build took a median of 26.23 seconds queued and 6.84 seconds shared on an M4 Mac mini.](docs/warm-builds.png)
+
+Four processes requested the same Wisply iOS test build at once. Each trial started the clock before launching the first caller and stopped when the last one finished. Both modes used the same source tree, environment, DerivedData and output path.
+
+| Warm build | Xcode launches per trial | Joined per trial | All four finished, median | Observed range |
+| --- | ---: | ---: | ---: | ---: |
+| Queued with `run --slot` | 4 | 0 | 26.23 s | 20.45–31.52 s |
+| Shared with `share` | 1 | 3 | 6.84 s | 5.67–11.12 s |
+
+All 32 requests in the eight warm trials succeeded. The app’s debug library and test manifest each had the same SHA-256 across those trials. Xcode compiled zero Swift files. The difference measures the cost of launching Xcode repeatedly for an up-to-date build. A single caller or four unrelated builds would have no duplicate requests to join.
+
+**What happened on a rebuild?** After clearing just the app and test intermediates, each mode compiled the same 1,644 Swift files. The queued group finished in 152.145 s and the shared group in 121.750 s. These are single observations. The first queued build alone took 139.46 s, so the three later invocations account for only about 12.69 s of the queued time. The test manifests matched, but the rebuilt debug libraries had different hashes. These trials cannot establish a typical rebuild speedup or equivalent binaries.
+
+### How we measured it
+
+- **Host** — shared M4 Mac mini with 16 GiB of memory, macOS 26.2 and Xcode 26.6, December 14, 2026. Other CI work could affect elapsed time.
+- **Workload** — `xcodebuild build-for-testing -jobs 3` for an arm64 Debug build targeting a generic iOS Simulator. This generated the app and test manifest. No UI tests ran in these trials.
+- **Checks** — we recorded Xcode starts, joins, Swift compile lines and each exit status, then parsed the test manifest. The [ten trial rows](benchmarks/data/ios-builds.csv) contain counts and elapsed seconds. The measured executable matches [the published sharing implementation](https://github.com/fal3/MacSlim/blob/46c7a5c095cb97d006d808e6c83cd278eabdcbf3/macslim).
+- **Replay** — run `/usr/bin/python3 benchmarks/report.py` to recompute medians. The [public demo](benchmarks/share.py) verifies sharing without the private Wisply checkout. Its timings cannot reproduce the app benchmark.
+
+To redraw both charts, run `python3 benchmarks/charts.py` in a Python environment with Matplotlib installed. The optional [chart script](benchmarks/charts.py) reads the CSV files and writes PNGs to `docs/`. MacSlim itself uses only the standard library.
+
+## Try sharing with a small Python app
 
 Run `/usr/bin/python3 benchmarks/share.py` from the checkout. Four processes request one Python zipapp with a shared working directory, output, environment and input key. The script counts actual producer invocations and runs the resulting archive. A one-second delay on the first invocation creates a window for all callers to overlap. This fixture tests correctness only.
 
@@ -17,9 +41,9 @@ A useful team trial should also count how often eligible requests actually overl
 
 The historical measurements below describe the earlier slot command. The report retains the original executable digest to make that distinction visible.
 
-## Mac mini · December 14, 2026
+## Slot benchmarks on the Mac mini
 
-Apple M4, 16 GiB, macOS 26.2, Xcode 26.6, Apple Swift 6.3.3, Apple Python 3.9.6. The tested executable was [`macslim`](macslim) at `c442d70ac7cb70551374b130f336b60fdb743465`, SHA-256 `5f0cc6bb2761a54f63258927334e228f4023e0004cd87d79200d7e4ae15e2a4a`. Start and end snapshots showed normal memory pressure, zero booted simulators and three other `xcodebuild` processes. The host was shared.
+Apple M4, 16 GiB, macOS 26.2, Xcode 26.6, Apple Swift 6.3.3, Apple Python 3.9.6. The tested executable was [`macslim`](https://github.com/fal3/MacSlim/blob/c442d70ac7cb70551374b130f336b60fdb743465/macslim) at `c442d70ac7cb70551374b130f336b60fdb743465`, SHA-256 `5f0cc6bb2761a54f63258927334e228f4023e0004cd87d79200d7e4ae15e2a4a`. Start and end snapshots showed normal memory pressure, zero booted simulators and three other `xcodebuild` processes. The host was shared.
 
 ### Simultaneous first use
 
@@ -44,6 +68,10 @@ A barrier released two processes per pair. Each bound the same ephemeral port on
 The resource conflict was deliberate. The result demonstrates mutual exclusion for cooperating callers. It says nothing about how often real projects collide. Separate ports can avoid the wait.
 
 ### Two Swift compiler processes
+
+![Peak process memory and time for two Swift compiles. Parallel used 221.2 MiB in 1.236 seconds, a shared slot used 128.0 MiB in 2.422 seconds, and a plain sequence used 110.5 MiB in 2.335 seconds.](docs/swift-pairs.png)
+
+A slot kept the two compilers from running together. When one caller controlled both jobs, a plain sequence used the least memory and finished slightly sooner than a slot. Parallel execution finished fastest.
 
 Each pair compiled the same eight public Swift files into separate object files. Six blocks covered all six orders of parallel, shared-slot and sequential execution. Each row reports the median of six pairs. All 36 measured commands succeeded. For each output filename, the full SHA-256 was constant across all 18 pairs.
 
