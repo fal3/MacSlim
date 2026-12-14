@@ -1,0 +1,19 @@
+{
+  "revision": "09be5d45d5ccd3c891d5dbefd98665ecc1c92fda",
+  "source": "Swabble/Sources/SwabbleCore",
+  "files": {
+    "Sources/SwabbleCore/Config/Config.swift": "8721cf060c5492d8b884b02b523aa38316d53f6946cc99ec6da5297382427911",
+    "Sources/SwabbleCore/Hooks/HookExecutor.swift": "45d3b48eb0872fa6ee31688a57339a2c32614fe322637b2a739361468688f82a",
+    "Sources/SwabbleCore/Speech/BufferConverter.swift": "0d0a1e6c4b979be9cf38c2ea844cdac59238cf108a26ad7c53c3e21749a3e6d1",
+    "Sources/SwabbleCore/Speech/SpeechPipeline.swift": "d170f20ba8f1ca75fc4ce39ad055d326a2a38bce6615da95b3effccdca515f00",
+    "Sources/SwabbleCore/Support/AttributedString+Sentences.swift": "dcbaa11076a51c577a3d76bf5ce4f8983534109dffb34a3f0aaeed66fc4e6cf4",
+    "Sources/SwabbleCore/Support/Logging.swift": "f14edf59d332e297adc5fe378bf8def24a0216161c818de589791da798bdc2f0",
+    "Sources/SwabbleCore/Support/OutputFormat.swift": "7034485339c311fc55d3588d07b5c185e861b2bb95a0ce10ca7e30c8b9bef097",
+    "Sources/SwabbleCore/Support/TranscriptsStore.swift": "b6f7ae78ce47f3b60be6db8355468875c99c6c3d8ece5bb5cc6580f04c9bafb6"
+  },
+  "macslim": "5f0cc6bb2761a54f63258927334e228f4023e0004cd87d79200d7e4ae15e2a4a",
+  "objects": [
+    "1a95f022cc8594471cde55e541368ed6276ade6de8eb26c9b12a267505f66fc5",
+    "d765212f1149c7ce8b30a65d57d33f5dbb6fc3ff921921a65ce5e493bc88dcd5"
+  ]
+}

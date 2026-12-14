@@ -1,0 +1,7 @@
+pair,mode,seconds,builds_succeeded,database_locked
+1,parallel,4.086,2,0
+2,macslim,3.254,2,0
+3,macslim,2.869,2,0
+4,parallel,1.735,2,0
+5,parallel,1.933,2,0
+6,macslim,2.564,2,0

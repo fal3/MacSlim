@@ -1,0 +1,93 @@
+# When does a shared slot help?
+
+Two independently launched test servers needed the same port. Both finished in **10 of 10 pairs with a shared slot** and **0 of 10 pairs without one**. The price of taking turns is waiting. Parallel Swift compiles finished sooner, and a plain sequence was the lightest choice when one caller could launch both jobs.
+
+## Mac mini · December 14, 2026
+
+Apple M4, 16 GiB, macOS 26.2, Xcode 26.6, Apple Swift 6.3.3, Apple Python 3.9.6. The tested executable was [`macslim`](macslim) at `c442d70ac7cb70551374b130f336b60fdb743465`, SHA-256 `5f0cc6bb2761a54f63258927334e228f4023e0004cd87d79200d7e4ae15e2a4a`. Start and end snapshots showed normal memory pressure, zero booted simulators and three other `xcodebuild` processes. The host was shared.
+
+### Simultaneous first use
+
+Two fresh Python processes loaded `slot()`, waited at a barrier, then requested the same new name in a fresh home. Each created an exclusive marker inside the slot, held it for 30 ms and removed it before release. A pass requires both processes to finish successfully.
+
+| Version | Successful pairs | Observation |
+| --- | ---: | --- |
+| `9c72450` | 0/20 | A racing open returned ENOENT. |
+| `c442d70` | 100/100 | No failed starts or overlapping markers. |
+
+The fix retries only an ENOENT on the first lock-file open against the same verified directory descriptor. There are at most four attempts. The separate CLI checks returned 75 on a busy slot, 143 on SIGTERM, 17 for a child exiting 17, then 0 on immediate reuse.
+
+### A fixed loopback port
+
+A barrier released two processes per pair. Each bound the same ephemeral port on `127.0.0.1`, served and checked 25 HTTP GETs to `/health`, then exited. Conditions alternated order over ten rounds. The wrapper used `run --slot demo-http --wait 5 --`.
+
+| Mode | Tasks completing 25 checks | Port collisions | Pairs with both tasks passing |
+| --- | ---: | ---: | ---: |
+| Unwrapped | 10/20 | 10 | 0/10 |
+| Shared slot | 20/20 | 0 | 10/10 |
+
+The resource conflict was deliberate. The result demonstrates mutual exclusion for cooperating callers. It says nothing about how often real projects collide. Separate ports can avoid the wait.
+
+### Two Swift compiler processes
+
+Each pair compiled the same eight public Swift files into separate object files. Six blocks covered all six orders of parallel, shared-slot and sequential execution. Each row reports the median of six pairs. All 36 measured commands succeeded. For each output filename, the full SHA-256 was constant across all 18 pairs.
+
+| Mode | Sampled peak footprint of both process trees | Time for both jobs | Peak simultaneous Swift frontends |
+| --- | ---: | ---: | ---: |
+| Parallel | 221.16 MiB | 1.236 s | 2 |
+| Shared slot | 128.025 MiB | 2.422 s | 1 |
+| Plain sequential | 110.545 MiB | 2.335 s | 1 |
+
+Each pair began at normal memory pressure. The sampler walked the live roots and descendants, counted each PID once per sample, summed `ri_phys_footprint` from `proc_pid_rusage` v2 and kept the largest sum. Samples included the wrappers and used a 20 ms sleep between walks. Short peaks can be missed and process memory may overlap. This measures the selected process trees only. System-wide memory savings, interactive responsiveness, battery life and UI test reliability were outside the experiment.
+
+### Two incremental Xcode builds
+
+Two callers shared the same scratch `DerivedData` directory and an unsigned local Swift package. A single source constant changed once before each pair. Both jobs used `-jobs 1`. Each mode ran three pairs. All six unwrapped builds and all six wrapped builds succeeded. Neither mode reported a database lock. Median pair times were **1.933 s unwrapped** and **2.869 s wrapped**. These runs provide no evidence for an Xcode conflict fix or a general speedup.
+
+## Reproduce
+
+Run from the repository root. No simulator, UI test, network service, production checkout or user recording is needed. The synthetic fixtures create a fresh temporary home per pair. Timing and race frequency vary by host.
+
+```sh
+/usr/bin/python3 -m unittest discover -s tests -v
+/usr/bin/python3 benchmarks/report.py
+/usr/bin/python3 benchmarks/port.py
+/usr/bin/python3 benchmarks/contention.py --exclusive --races 100 --pairs 3
+```
+
+[report.py](benchmarks/report.py) recomputes medians and checks trial order from the saved [Swift](benchmarks/data/swift.csv) and [Xcode](benchmarks/data/xcode.csv) tables. It also checks the CLI digest. [inputs.json](benchmarks/data/inputs.json) records the source and object hashes. Raw host logs and third-party source files are excluded.
+
+For the before/after stress test, use a Git checkout containing both commits. The older run deliberately exercises a defect and exits nonzero if a failure occurs. A clean run on a particular machine is also possible.
+
+```sh
+work="$(mktemp -d)"
+git show 9c72450:macslim > "$work/before"
+git show c442d70:macslim > "$work/after"
+/usr/bin/python3 benchmarks/contention.py --cli "$work/before" --exclusive --races 20 --pairs 0
+/usr/bin/python3 benchmarks/contention.py --cli "$work/after" --exclusive --races 100 --pairs 0
+```
+
+### Optional real build replay
+
+Use an Apple silicon test Mac with Xcode, adequate scratch space and an existing checkout of [the pinned public source](https://github.com/openclaw/openclaw/tree/09be5d45d5ccd3c891d5dbefd98665ecc1c92fda/Swabble). Set `CHECKOUT` to that repository's root. The following commands export only the eight inputs. The replay copies checked bytes to a temporary directory and uses a generated package manifest. It does not run the source checkout's own build scripts.
+
+```sh
+src="$(mktemp -d)"
+revision=09be5d45d5ccd3c891d5dbefd98665ecc1c92fda
+git -C "$CHECKOUT" archive "$revision:Swabble" Sources/SwabbleCore | tar -xf - -C "$src"
+/usr/bin/python3 benchmarks/builds.py check "$src"
+/usr/bin/python3 benchmarks/builds.py swift "$src"
+/usr/bin/python3 benchmarks/builds.py xcode "$src"
+```
+
+[builds.py](benchmarks/builds.py) uses utility QoS and nice level 10 for the measured jobs. Swift uses version 6, target `arm64-apple-macosx26.0`, the selected macOS SDK, `-O -whole-module-optimization -parse-as-library -module-name Swabble -emit-object`, a shared warm module cache and distinct output paths. It warms one serial and one shared-slot pair before measuring all orders. Object hashes can change with the toolchain and paths. Compare each output to itself within a run.
+
+Xcode warms the package twice, then runs parallel, shared, shared, parallel, parallel, shared. The replay uses its own temporary home and launches the build tool directly. The original mini Xcode harness used a thin shell script that executed the same build command and a separate slot in the tester's home. Minor differences in startup and sampling are expected. The script emits one JSON row per measured pair and leaves the saved tables alone.
+
+## Separate local cross-check
+
+Apple silicon, macOS 27.2.1, Apple Python 3.9.6. The simpler 50-pair barrier test without a marker (`--races 50 --pairs 0`) saw 19 ENOENT failures in 100 processes on `9c72450`, then 0 in 100 on `c442d70`. With the exclusive marker, 100/100 fresh pairs passed. The loopback test again completed 10/20 jobs unwrapped and 20/20 wrapped.
+
+Three pairs of 300 ms sleeps overlapped by 309.900, 310.028 and 309.399 ms unwrapped, then 0, 0 and 0 ms wrapped. Median wall times were 382.296 and 803.092 ms respectively. The fixture uses the system `CLOCK_MONOTONIC` clock to compare children. An earlier run used process-relative Python 3.9 clocks and was discarded.
+
+The replay was also exercised locally with Xcode 27.3 and Swift 6.4.4 at reduced priority. All 36 measured compiles produced stable per-filename hashes and all 12 incremental builds succeeded. The local replay checks the instructions. These observations are separate from the mini tables above.
