@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Share a named, per-user slot between foreground developer jobs."""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+
+def slot_name(value):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", value):
+        raise argparse.ArgumentTypeError("use 1-63 lowercase letters, digits, _ or - starting with a letter or digit")
+    return value
+
+
+def seconds(value):
+    n = float(value)
+    if n < 0 or not math.isfinite(n):
+        raise argparse.ArgumentTypeError("use a finite nonnegative number of seconds")
+    return n
+
+
+def lock_root():
+    return Path.home() / "Library" / "Application Support" / "MacSlim" / "slots"
+
+
+@contextlib.contextmanager
+def slot(name, timeout):
+    # A stable inode matters. Never delete, truncate or rewrite a live lock.
+    root = lock_root()
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PermissionError("unsafe slot directory")
+        fd = os.open(slot_name(name) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=directory)
+    finally:
+        os.close(directory)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise PermissionError("unsafe slot file")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                delay = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+                if delay <= 0:
+                    raise TimeoutError("slot busy") from None
+                time.sleep(delay)
+        yield
+    finally:
+        os.close(fd)
+
+
+def supervise(command):
+    """Keep the lock in this process while the direct child runs."""
+    child = None
+    pending = []
+
+    def forward(number, _frame):
+        if child is None:
+            pending.append(number)
+        elif child.poll() is None:
+            child.send_signal(number)
+
+    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        try:
+            child = subprocess.Popen(command, close_fds=True)
+        except FileNotFoundError:
+            print("macslim: executable not found", file=sys.stderr)
+            return 127
+        except OSError:
+            print("macslim: could not start executable", file=sys.stderr)
+            return 126
+        for number in pending:
+            forward(number, None)
+        rc = child.wait()
+        return rc if rc >= 0 else 128 - rc
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def probe(argv, parse):
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=5, check=True)
+        return parse(result.stdout.decode("utf-8", errors="replace"))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def builds(text):
+    names = [line.strip() for line in text.splitlines() if line.strip()]
+    return names.count("xcodebuild") if names else None
+
+
+def booted(text):
+    groups = json.loads(text)["devices"]
+    if not isinstance(groups, dict):
+        raise ValueError()
+    total = 0
+    for group in groups.values():
+        if not isinstance(group, list):
+            raise ValueError()
+        for device in group:
+            state = device["state"]
+            if not isinstance(state, str) or not state:
+                raise ValueError()
+            total += state == "Booted"
+    return total
+
+
+def pressure(text):
+    return {"1": "normal", "2": "warning", "4": "critical"}.get(text.strip())
+
+
+def snapshot():
+    return {
+        "xcodebuild_processes": probe(["/bin/ps", "-axo", "ucomm="], builds),
+        "booted_simulators": probe(["/usr/bin/xcrun", "simctl", "list", "devices", "booted", "--json"], booted),
+        "memory_pressure": probe(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"], pressure),
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="macslim", description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    status = commands.add_parser("status", help="print a read-only summary")
+    status.add_argument("--json", action="store_true")
+    run = commands.add_parser("run", help="wait for a local slot and run a foreground command")
+    run.add_argument("--slot", type=slot_name, default="simulator", help="slot name (default simulator)")
+    run.add_argument("--wait", type=seconds, metavar="SECONDS", help="limit queue time (0 means try once)")
+    run.add_argument("command", nargs=argparse.REMAINDER, help="-- program [arguments ...]")
+    args = parser.parse_args(argv)
+    if args.action == "status":
+        data = snapshot()
+        if args.json:
+            print(json.dumps(data, sort_keys=True))
+        else:
+            for label, key in (("xcodebuild processes", "xcodebuild_processes"),
+                               ("Booted simulators", "booted_simulators"), ("Memory pressure", "memory_pressure")):
+                print(f"{label}: {data[key] if data[key] is not None else 'unknown'}")
+        return 0
+    if len(args.command) < 2 or args.command[0] != "--" or not args.command[1]:
+        run.error("supply -- followed by a foreground command")
+    try:
+        with slot(args.slot, args.wait):
+            return supervise(args.command[1:])
+    except TimeoutError:
+        print("macslim: slot busy", file=sys.stderr)
+        return 75
+    except OSError:
+        print("macslim: cannot open or lock private slot", file=sys.stderr)
+        return 73
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
