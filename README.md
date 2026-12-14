@@ -7,6 +7,14 @@ Coordinate local developer commands from separate terminals, agents and CI runne
 
 Independent outputs and unrelated slots can run concurrently. The executable needs Python 3.9 or newer and has no package dependencies or resident service.
 
+## Get started
+
+```sh
+git clone https://github.com/fal3/MacSlim.git
+cd MacSlim
+./macslim --help
+```
+
 ## Share a build
 
 Copy the single executable to your PATH, or use it from the checkout. Run this demo to compare four clients queuing four builds with four clients sharing one build. It uses a temporary directory and verifies the resulting Python application.
@@ -90,4 +98,4 @@ The tests use disposable jobs, temporary homes and simulated status probes. The 
 
 ## Licensing
 
-[MIT](LICENSE.proposed) is the proposed license. The owner has yet to adopt it for distribution.
+Released under the [MIT License](LICENSE).
