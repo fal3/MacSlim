@@ -43,8 +43,19 @@ def slot(name, timeout):
         info = os.fstat(directory)
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise PermissionError("unsafe slot directory")
-        fd = os.open(slot_name(name) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     0o600, dir_fd=directory)
+        leaf = slot_name(name) + ".lock"
+        # On Darwin a racing first openat(O_CREAT | O_NOFOLLOW) can report
+        # ENOENT. Retry just that open against the already-checked directory.
+        # Keep the same flags on every attempt and validate the resulting fd.
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        for attempt in range(4):
+            try:
+                fd = os.open(leaf, flags, 0o600, dir_fd=directory)
+                break
+            except FileNotFoundError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.001 * (2 ** attempt))
     finally:
         os.close(directory)
     try:
